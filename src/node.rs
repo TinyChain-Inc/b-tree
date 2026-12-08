@@ -183,28 +183,21 @@ impl<R> Node<Vec<R>> {
         }
     }
 
-    /// Decode a node using a bounded row codec and an independent child limit.
+    /// Decode a node using a caller-provided bounded row decoder and an independent child limit.
     /// Index nodes must have at least one separator and one more child than row.
-    pub async fn decode_bounded<M, D>(
-        context: M::Context,
+    pub async fn decode_bounded<D: de::Decoder>(
         decoder: &mut D,
         max_children: usize,
-    ) -> Result<Self, D::Error>
-    where
-        M: de::FromStream + Into<Vec<R>>,
-        D: de::Decoder,
-    {
-        match decode_node::<M, _>(context, decoder, max_children).await? {
-            Node::Leaf(rows) => Ok(Self::Leaf(rows.into())),
-            Node::Index(rows, children) => {
-                let rows = rows.into();
-                if !valid_fanout(rows.len(), children.len()) {
-                    return Err(de::Error::custom("invalid B+Tree fanout"));
-                }
-
-                Ok(Self::Index(rows, children))
-            }
+        rows: impl AsyncFnOnce(&mut D) -> Result<Vec<R>, D::Error>,
+    ) -> Result<Self, D::Error> {
+        let node = decode_node(decoder, max_children, rows).await?;
+        if let Self::Index(rows, children) = &node
+            && !valid_fanout(rows.len(), children.len())
+        {
+            return Err(de::Error::custom("invalid B+Tree fanout"));
         }
+
+        Ok(node)
     }
 }
 
@@ -214,15 +207,11 @@ fn valid_fanout(rows: usize, children: usize) -> bool {
 }
 
 #[cfg(feature = "stream")]
-async fn decode_node<N, D>(
-    context: N::Context,
+async fn decode_node<N, D: de::Decoder>(
     decoder: &mut D,
     max_children: usize,
-) -> Result<Node<N>, D::Error>
-where
-    N: de::FromStream,
-    D: de::Decoder,
-{
+    rows: impl AsyncFnOnce(&mut D) -> Result<N, D::Error>,
+) -> Result<Node<N>, D::Error> {
     let mut fields = decoder.open_container(de::Kind::Seq, None).await?;
     if fields.slot() == de::Slot::End {
         return Err(de::Error::custom("missing B+Tree leaf flag"));
@@ -234,7 +223,7 @@ where
         return Err(de::Error::custom("missing B+Tree rows"));
     }
 
-    let rows = N::from_stream(context, decoder).await?;
+    let rows = rows(decoder).await?;
     decoder.finish_child(&mut fields).await?;
     let node = if leaf {
         Node::Leaf(rows)
@@ -278,7 +267,10 @@ where
         cxt: Self::Context,
         decoder: &mut D,
     ) -> Result<Self, D::Error> {
-        decode_node(cxt, decoder, usize::MAX).await
+        decode_node(decoder, usize::MAX, async move |decoder| {
+            N::from_stream(cxt, decoder).await
+        })
+        .await
     }
 }
 
