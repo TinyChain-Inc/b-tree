@@ -100,7 +100,8 @@ impl<V> Range<V> {
 }
 
 impl<V> Range<V> {
-    pub(super) fn validate<C>(&self, columns: usize, collator: &RangeCollator<C>) -> io::Result<()>
+    /// Check that the range fits the schema width and its bounds are ordered.
+    pub fn validate<C>(&self, columns: usize, collator: &RangeCollator<C>) -> io::Result<()>
     where
         V: Borrow<C::Value>,
         C: Collate,
@@ -200,7 +201,7 @@ impl<V> Range<V> {
 }
 
 impl<BV> Range<BV> {
-    fn overlaps_key<C>(&self, key: &[C::Value], collator: &RangeCollator<C>) -> Overlap
+    pub(crate) fn overlaps_key<C>(&self, key: &[C::Value], collator: &RangeCollator<C>) -> Overlap
     where
         BV: Borrow<C::Value>,
         C: Collate,

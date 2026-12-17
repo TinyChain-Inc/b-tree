@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
 };
 
-use collate::{Collate, OverlapsValue};
+use collate::{Collate, Overlap, OverlapsValue};
 use freqfs::{DirDeref, FileLoad, FileReadGuard};
 use futures::{
     future::{self, Future, FutureExt},
@@ -18,8 +18,8 @@ use safecast::AsType;
 use smallvec::SmallVec;
 use uuid::Uuid;
 
-use crate::{NODE_STACK_SIZE, node::Block, range::Range};
 use super::{BTree, Key, Leaf, Node, ROOT, RangeCollator, Schema, validate_index, validate_rows};
+use crate::{NODE_STACK_SIZE, node::Block, range::Range};
 
 type ScopedKeys<'a, V> = Pin<Box<dyn Stream<Item = Result<Key<V>, io::Error>> + Send + 'a>>;
 
@@ -155,8 +155,20 @@ where
         &self,
         key: &[V],
     ) -> Result<(Vec<(Uuid, usize)>, bool), io::Error> {
+        let (path, found, _) = self.locate_leaf(key).await?;
+        Ok((path, found))
+    }
+
+    async fn locate_leaf<V: Borrow<S::Value>>(
+        &self,
+        key: &[V],
+    ) -> io::Result<(
+        Vec<(Uuid, usize)>,
+        bool,
+        Option<FileReadGuard<'_, Node<S::Value>>>,
+    )> {
         let mut found = false;
-        let path = self
+        let (path, leaf) = self
             .visit_ordered(
                 key,
                 |row, key| self.collator.cmp_keys(row, key),
@@ -169,29 +181,33 @@ where
             )
             .await?;
 
-        Ok((path, found))
+        Ok((path, found, leaf))
     }
 
-    // Keep only one root-to-leaf path and one borrowed node. The returned slot
-    // is also an insertion position when no matching value is found.
     pub(super) async fn visit_equivalent<V: Borrow<S::Value>>(
         &self,
         key: &[V],
         visit: impl FnMut(&[(Uuid, usize)], &[S::Value]) -> Result<bool, io::Error>,
-    ) -> Result<Vec<(Uuid, usize)>, io::Error> {
+    ) -> io::Result<()> {
         self.visit_ordered(key, |row, key| self.collator.cmp_slices(row, key), visit)
-            .await
+            .await?;
+
+        Ok(())
     }
 
     // Ordinary groups support semantic prefixes and replacement. Complete-key
     // identity search can narrow them by physical order, including across leaves.
     // Residual ties still require equality checks; refinement need not be total.
+    // A missing guard means the returned insertion slot is past the leaf's end.
     async fn visit_ordered<V: Borrow<S::Value>>(
         &self,
         key: &[V],
         compare: impl Fn(&[S::Value], &[V]) -> Ordering,
         mut visit: impl FnMut(&[(Uuid, usize)], &[S::Value]) -> Result<bool, io::Error>,
-    ) -> Result<Vec<(Uuid, usize)>, io::Error> {
+    ) -> io::Result<(
+        Vec<(Uuid, usize)>,
+        Option<FileReadGuard<'_, Node<S::Value>>>,
+    )> {
         let mut path = Vec::new();
         let mut id = ROOT;
         let mut node = loop {
@@ -237,7 +253,7 @@ where
             for (slot, row) in rows.iter().enumerate().skip(start) {
                 path.last_mut().expect("leaf path").1 = slot;
                 if !compare(row, key).is_eq() || visit(&path, row)? {
-                    return Ok(path);
+                    return Ok((path, Some(node)));
                 }
             }
 
@@ -251,7 +267,7 @@ where
                 .await?
             {
                 Some(next) => node = next,
-                None => return Ok(path),
+                None => return Ok((path, None)),
             }
         }
     }
@@ -354,90 +370,73 @@ where
         BV: Borrow<S::Value>,
     {
         range.validate(self.schema.len(), &self.collator)?;
-        let root = self
+        self.count_inner(range, ROOT, Vec::new()).await
+    }
+
+    async fn count_inner<BV>(
+        &self,
+        range: &Range<BV>,
+        id: Uuid,
+        mut ancestors: Vec<Uuid>,
+    ) -> io::Result<u64>
+    where
+        BV: Borrow<S::Value>,
+    {
+        if ancestors.contains(&id) {
+            return Err(freqfs::IntegrityError::invalid_data(
+                "cycle in BTree ancestry",
+            ));
+        }
+
+        ancestors.push(id);
+        let node = self
             .dir
             .as_dir()
-            .read_file(ROOT.hyphenated().encode_lower(&mut Uuid::encode_buffer()))
+            .read_file(id.hyphenated().encode_lower(&mut Uuid::encode_buffer()))
             .await
             .map_err(super::required_node_error)?;
 
-        self.count_inner(range, root, vec![ROOT]).await
-    }
-
-    fn count_inner<'a, BV>(
-        &'a self,
-        range: &'a Range<BV>,
-        node: FileReadGuard<'a, Node<S::Value>>,
-        ancestors: Vec<Uuid>,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, io::Error>> + 'a>>
-    where
-        BV: Borrow<S::Value> + 'a,
-    {
-        Box::pin(async move {
-            match &*node {
-                Node::Leaf(keys) => {
-                    validate_rows(keys, self.schema.len())?;
-                    if range.is_empty() {
-                        return Ok(keys.len() as u64);
-                    }
-
-                    let (l, r) = keys.bisect(range, &self.collator);
-
-                    if l == keys.len() {
-                        Ok(0)
-                    } else if l == r {
-                        if range.contains_value(&keys[l], &self.collator) {
-                            Ok(1)
-                        } else {
-                            Ok(0)
-                        }
-                    } else {
-                        Ok((r - l) as u64)
-                    }
+        match &*node {
+            Node::Leaf(keys) => {
+                validate_rows(keys, self.schema.len())?;
+                if range.is_empty() {
+                    return Ok(keys.len() as u64);
                 }
-                Node::Index(separators, children) => {
-                    validate_index(&*self.schema, &self.collator, separators, children)?;
-                    let (start, end) = range.child_slots(separators, &self.collator);
-                    if start >= end {
-                        return Ok(0);
+
+                let (l, r) = keys.bisect(range, &self.collator);
+
+                if l == keys.len() {
+                    Ok(0)
+                } else if l == r {
+                    if range.contains_value(&keys[l], &self.collator) {
+                        Ok(1)
+                    } else {
+                        Ok(0)
                     }
-
-                    let children = children[start..end].to_vec();
-                    drop(node);
-                    stream::iter(children)
-                        .then(|node_id| {
-                            let mut ancestors = ancestors.clone();
-                            async move {
-                                if ancestors.contains(&node_id) {
-                                    return Err(freqfs::IntegrityError::invalid_data(
-                                        "cycle in BTree ancestry",
-                                    ));
-                                }
-                                ancestors.push(node_id);
-                                let node = self
-                                    .dir
-                                    .as_dir()
-                                    .read_file(
-                                        node_id
-                                            .hyphenated()
-                                            .encode_lower(&mut Uuid::encode_buffer()),
-                                    )
-                                    .await
-                                    .map_err(super::required_node_error)?;
-
-                                Ok(self.count_inner(range, node, ancestors))
-                            }
-                        })
-                        .try_buffer_unordered(num_cpus::get().max(1))
-                        .try_fold(0u64, |sum, count| {
-                            future::ready(sum.checked_add(count).ok_or_else(|| {
-                                freqfs::IntegrityError::invalid_data("BTree count overflow")
-                            }))
-                        })
-                        .await
+                } else {
+                    Ok((r - l) as u64)
                 }
             }
-        })
+            Node::Index(separators, children) => {
+                validate_index(&*self.schema, &self.collator, separators, children)?;
+                let (start, end) = range.child_slots(separators, &self.collator);
+                if start >= end {
+                    return Ok(0);
+                }
+
+                let children = children[start..end].to_vec();
+                drop(node);
+                stream::iter(children)
+                    .map(|child| Box::pin(self.count_inner(range, child, ancestors.clone())))
+                    .buffer_unordered(num_cpus::get().max(1))
+                    .try_fold(0u64, |sum, count| {
+                        future::ready(sum.checked_add(count).ok_or_else(|| {
+                            freqfs::IntegrityError::invalid_data("BTree count overflow")
+                        }))
+                    })
+                    .await
+            }
+        }
     }
 
     /// Return the first key in this B+Tree within the given `range`, if any.
@@ -467,9 +466,59 @@ where
     where
         BV: Borrow<S::Value>,
     {
-        let mut path = Vec::new();
+        self.read_leaf(range, reverse, None, |rows| {
+            read(&rows[if reverse { rows.len() - 1 } else { 0 }])
+        })
+        .await
+    }
+
+    /// Copy matching keys from one leaf in scan order. Pass the last complete
+    /// key as `after` to continue exclusively within the same range and direction.
+    /// Each call reads the current tree. If the key was deleted, resume beyond
+    /// its collation group. Hold one read guard across calls for a stable scan.
+    pub async fn read_batch(
+        &self,
+        range: &Range<S::Value>,
+        reverse: bool,
+        after: Option<&[S::Value]>,
+    ) -> io::Result<Vec<Key<S::Value>>> {
+        range.validate(self.schema.len(), &self.collator)?;
+        if after.is_some_and(|key| {
+            key.len() != self.schema.len()
+                || matches!(
+                    range.overlaps_key(key, &self.collator),
+                    Overlap::Empty | Overlap::Less | Overlap::Greater
+                )
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a complete continuation key in the scan range",
+            ));
+        }
+
+        let batch = self
+            .read_leaf(range, reverse, after, |rows| {
+                let keys = rows.iter().map(stack_key);
+                if reverse {
+                    keys.rev().collect()
+                } else {
+                    keys.collect()
+                }
+            })
+            .await?;
+
+        Ok(batch.unwrap_or_default())
+    }
+
+    async fn first_leaf<'a, BV: Borrow<S::Value>>(
+        &'a self,
+        range: &Range<BV>,
+        reverse: bool,
+        before: Option<&[S::Value]>,
+        path: &mut Vec<(Uuid, usize)>,
+    ) -> io::Result<Option<FileReadGuard<'a, Node<S::Value>>>> {
         let mut id = ROOT;
-        let mut node = loop {
+        loop {
             if path.iter().any(|(ancestor, _)| *ancestor == id) {
                 return Err(freqfs::IntegrityError::invalid_data(
                     "cycle in BTree ancestry",
@@ -491,45 +540,95 @@ where
                         return Ok(None);
                     }
 
-                    let slot = if reverse { end - 1 } else { start };
+                    let slot = if let Some(key) = before {
+                        let slot = separators
+                            .partition_point(|row| self.collator.cmp_keys(row, key).is_lt());
+                        slot.clamp(start, end - 1)
+                    } else if reverse {
+                        end - 1
+                    } else {
+                        start
+                    };
                     path.push((id, slot));
                     id = children[slot];
                 }
                 Node::Leaf(rows) => {
                     validate_rows(rows, self.schema.len())?;
                     path.push((id, 0));
-                    break node;
+                    return Ok(Some(node));
                 }
+            }
+        }
+    }
+
+    async fn read_leaf<BV: Borrow<S::Value>, R>(
+        &self,
+        range: &Range<BV>,
+        reverse: bool,
+        after: Option<&[S::Value]>,
+        read: impl FnOnce(&[Vec<S::Value>]) -> R,
+    ) -> io::Result<Option<R>> {
+        let stop = |separator: &[S::Value]| {
+            let order = range.cmp_endpoint(separator, reverse, &self.collator);
+            if reverse {
+                order.is_lt()
+            } else {
+                order.is_gt()
             }
         };
 
-        loop {
-            let Node::Leaf(rows) = &*node else {
+        let mut path = Vec::new();
+        let mut limit = None;
+        let mut node = if let Some(key) = after {
+            let (located, found, leaf) = self.locate_leaf(key).await?;
+            if reverse && !found {
+                drop(leaf);
+                self.first_leaf(range, true, Some(key), &mut path).await?
+            } else {
+                path = located;
+                if let Some(leaf) = leaf {
+                    let slot = path.last().expect("located leaf").1;
+                    limit = Some(slot + usize::from(found && !reverse));
+                    Some(leaf)
+                } else {
+                    // The insertion slot is past the end of this leaf.
+                    self.adjacent_leaf_until(&mut path, true, stop).await?
+                }
+            }
+        } else {
+            self.first_leaf(range, reverse, None, &mut path).await?
+        };
+
+        let missing_upper = if reverse && limit.is_none() {
+            after
+        } else {
+            None
+        };
+        while let Some(leaf) = node {
+            let Node::Leaf(rows) = &*leaf else {
                 return Err(freqfs::IntegrityError::invalid_data("expected leaf"));
             };
 
-            let (start, end) = rows.bisect(range, &self.collator);
-            if start < end {
-                let row = &rows[if reverse { end - 1 } else { start }];
-                return Ok(Some(read(row)));
+            let (mut start, mut end) = rows.bisect(range, &self.collator);
+            if let Some(slot) = limit.take() {
+                if reverse {
+                    end = end.min(slot);
+                } else {
+                    start = start.max(slot);
+                }
+            } else if let Some(key) = missing_upper {
+                end = end.min(rows.bisect_left(key, &self.collator));
             }
-            drop(node);
 
-            match self
-                .adjacent_leaf_until(&mut path, !reverse, |separator| {
-                    let order = range.cmp_endpoint(separator, reverse, &self.collator);
-                    if reverse {
-                        order.is_lt()
-                    } else {
-                        order.is_gt()
-                    }
-                })
-                .await?
-            {
-                Some(next) => node = next,
-                None => return Ok(None),
+            if start < end {
+                return Ok(Some(read(&rows[start..end])));
             }
+
+            drop(leaf);
+            node = self.adjacent_leaf_until(&mut path, !reverse, stop).await?;
         }
+
+        Ok(None)
     }
 
     /// Return `true` if the given `range` of this B+Tree contains zero keys.

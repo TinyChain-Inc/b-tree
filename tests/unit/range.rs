@@ -3,8 +3,8 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use smallvec::smallvec;
 
-use crate::RangeCollator;
 use super::Range;
+use crate::RangeCollator;
 
 #[test]
 fn hierarchical_range_overlap_uses_value_boundaries() {

@@ -11,6 +11,12 @@ for its root, and `BTreeLock::load` for an existing tree. Loading never creates 
 missing root. Synchronize a newly created tree before relying on reopening it
 after a restart.
 
+Use a read guard for scans. For callers that need to release the guard between
+batches, `read_batch` returns at most one leaf's matching keys as owned values.
+Continue with the last complete key. Each call seeks in the tree under the
+current guard. A stable scan across batches requires a read guard spanning the
+calls or a snapshot managed by the caller.
+
 Run `cargo test --all-targets --all-features` to include the native integration tests.
 
 ## Native storage
