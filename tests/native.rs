@@ -14,14 +14,14 @@ use self::observations::{COLLATIONS, INDEX_WRITES, LEAF_READS};
 
 #[path = "../examples/support/adapters.rs"]
 mod adapters;
-#[path = "common/directory.rs"]
-mod directory;
-#[path = "common/observations.rs"]
-mod observations;
 #[path = "native/construction.rs"]
 mod construction;
+#[path = "common/directory.rs"]
+mod directory;
 #[path = "native/lifecycle.rs"]
 mod lifecycle;
+#[path = "common/observations.rs"]
+mod observations;
 #[path = "native/replacement.rs"]
 mod replacement;
 #[path = "native/separators.rs"]

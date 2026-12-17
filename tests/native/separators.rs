@@ -236,6 +236,40 @@ async fn compact_separators_preserve_complete_rows_and_boundaries() -> io::Resul
             .await?;
         assert_eq!(actual, expected);
 
+        for reverse in [false, true] {
+            let range = Range::with_range(smallvec![], 2..14);
+            let mut selected = expected[6..42].to_vec();
+            if reverse {
+                selected.reverse();
+            }
+
+            let mut actual = Vec::new();
+            let mut after: Option<b_tree::Key<i16>> = None;
+            loop {
+                let batch = tree
+                    .read()
+                    .await
+                    .read_batch(&range, reverse, after.as_deref())
+                    .await?;
+                let Some(last) = batch.last() else { break };
+                after = Some(last.clone());
+                actual.extend(batch.into_iter().map(|key| key.into_vec()));
+                drop(tree.try_write()?);
+            }
+
+            assert_eq!(actual, selected);
+
+            let anchor = &selected[selected.len() / 2];
+            assert!(tree.write().await.delete(anchor).await?);
+            let batch = tree
+                .read()
+                .await
+                .read_batch(&range, reverse, Some(anchor))
+                .await?;
+            assert_eq!(batch[0].as_slice(), selected[selected.len() / 2 + 1]);
+            tree.write().await.insert(anchor.clone()).await?;
+        }
+
         let root = dir
             .read()
             .await

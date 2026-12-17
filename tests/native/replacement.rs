@@ -78,11 +78,46 @@ async fn residual_ties_still_detect_nonadjacent_duplicates() -> io::Result<()> {
         let fixture = TestDir::new("residual_duplicates")?;
         let cache = Cache::<File>::new(1024 * 1024, None, 0, std::time::Duration::from_secs(3));
         let dir = cache.load(fixture.path().to_owned())?;
-        let tree =
-            BTreeLock::create(ExampleSchema::<i16>::new(1), Residual(parity), dir.clone()).await?;
-        for key in [1, 3, 5] {
+        let mut schema = ExampleSchema::<i16>::new(1);
+        schema.order = 3;
+        let tree = BTreeLock::create(schema, Residual(parity), dir.clone()).await?;
+        for key in [1, 3, 5, 7, 9] {
             tree.write().await.insert(vec![key]).await?;
         }
+
+        for reverse in [false, true] {
+            let range = Range::default();
+            let mut expected = vec![1, 3, 5, 7, 9];
+            if reverse {
+                expected.reverse();
+            }
+
+            let mut after: Option<b_tree::Key<i16>> = None;
+            let mut scanned = Vec::new();
+            loop {
+                let keys = tree
+                    .read()
+                    .await
+                    .read_batch(&range, reverse, after.as_deref())
+                    .await?;
+                let Some(last) = keys.last() else { break };
+                after = Some(last.clone());
+                scanned.extend(keys.into_iter().map(|key| key[0]));
+            }
+
+            assert_eq!(scanned, expected);
+
+            // An absent continuation collates equal to every stored key.
+            // Resume past the whole group, even when it spans several leaves.
+            assert!(
+                tree.read()
+                    .await
+                    .read_batch(&range, reverse, Some(&[11]))
+                    .await?
+                    .is_empty()
+            );
+        }
+
         for key in [1, 3, 5] {
             assert_eq!(
                 tree.read().await.get(&[key]).await?.unwrap().as_slice(),
